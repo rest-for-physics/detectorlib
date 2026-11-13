@@ -169,6 +169,13 @@ TRestEvent* TRestDetectorElectronDiffusionProcess::ProcessEvent(TRestEvent* inpu
         wValue = (totalEnergy * REST_Units::eV) / fMaxHits;
     }
 
+    // The number of electrons of a hit (energy / wValue) is not an integer. The fraction of electron that a
+    // hit cannot produce is carried over to the next hits of the event, starting from a random fraction.
+    // This way the expected number of electrons of every hit is exactly energy / wValue (also for hits
+    // with less energy than the W-value, which produce one electron only from time to time), and the
+    // rounding does not add fluctuations: the charge of the event is conserved within one electron.
+    double pendingElectrons = fRandom->Uniform(0, 1);
+
     for (const auto& hitIndex : hitsToProcess) {
         TRestHits* hits = fInputHitsEvent->GetHits();
 
@@ -198,28 +205,33 @@ TRestEvent* TRestDetectorElectronDiffusionProcess::ProcessEvent(TRestEvent* inpu
 
             Double_t driftDistance = plane->GetDistanceTo({x, y, z});
 
-            double numberOfElectrons = energy * REST_Units::eV / wValue;
+            // number of primary electrons of this hit. It is not an integer, and with the Fano option it
+            // could even be negative for hits with very low energy
+            double primaryElectrons = energy * REST_Units::eV / fWValue;
             if (fUseFanoFactor) {
                 if (fFanoFactor <= 0) {
                     throw runtime_error("Fano factor not valid");
                 }
-                const auto sigma = TMath::Sqrt(fFanoFactor * numberOfElectrons);
-                numberOfElectrons = fRandom->Gaus(numberOfElectrons, sigma);
+                const auto sigma = TMath::Sqrt(fFanoFactor * primaryElectrons);
+                primaryElectrons = fRandom->Gaus(primaryElectrons, sigma);
             } else if (fPoissonElectronExcitation) {
                 // this is probably a bad idea, we only keep it for backwards compatibility
-                numberOfElectrons = fRandom->Poisson(energy * REST_Units::eV / fWValue);
+                primaryElectrons = fRandom->Poisson(primaryElectrons);
             }
 
-            if (wValue != fWValue) {
-                // reduce the number of electrons to improve speed
-                numberOfElectrons = static_cast<unsigned int>(numberOfElectrons * fWValue / wValue);
-            }
+            // if the number of hits is limited (wValue > fWValue) each of the electrons we produce stands
+            // for wValue / fWValue primary electrons, which reduces the number of electrons to improve speed
+            pendingElectrons += primaryElectrons * fWValue / wValue;
 
-            if (numberOfElectrons <= 0) {
-                numberOfElectrons = 1;
-            }
+            // integer number of electrons to produce. The remainder (which is negative if the fluctuation
+            // took away more electrons than there were pending) is left for the next hits
+            const unsigned int numberOfElectrons =
+                pendingElectrons > 0 ? static_cast<unsigned int>(pendingElectrons) : 0;
+            pendingElectrons -= numberOfElectrons;
 
-            const Double_t energyPerElectron = energy * REST_Units::eV / numberOfElectrons;
+            // All the electrons carry the same energy. Then the energy of the output event is proportional
+            // to its number of electrons, and it is equal to the input energy on average.
+            const Double_t energyPerElectron = wValue;
 
             Double_t longitudinalDiffusion =
                 10. * TMath::Sqrt(driftDistance / 10.) * fLongitudinalDiffusionCoefficient;  // mm
